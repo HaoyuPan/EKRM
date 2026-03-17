@@ -1,6 +1,9 @@
+import re
 from collections import Counter
 from dataclasses import dataclass
-from functools import cached_property
+from datetime import datetime
+from functools import cached_property, lru_cache
+from pathlib import Path
 
 import cupy as cp
 import cupyx.scipy as sp
@@ -25,6 +28,7 @@ def hex_color_to_rgb_color(hex_string):
 
 class EKRM:
     def __init__(self, path):
+        path = path if isinstance(path, Path) else Path(path)
         self.raw_image_path = path
 
     @dataclass
@@ -62,6 +66,9 @@ class EKRM:
         return img
 
     def save_image(self, img, path):
+        path = Path(path)
+        path = path if path.suffix else path.with_suffix('.png')
+        path = self.get_opath(path, is_dir=False)
         if not isinstance(img, Image.Image):
             if not isinstance(img, cp.ndarray):
                 img = cp.asarray(img)
@@ -85,23 +92,65 @@ class EKRM:
             img = Image.fromarray(img)
         img.save(str(path))
 
+    @lru_cache(maxsize=20)
+    def get_image_array(self, specify):
+        match specify:
+            case Colorspace.rgb:
+                with Image.open(self.raw_image_path, 'r') as img:
+                    return cp.asarray(img)
+            case Colorspace.lab:
+                img = self.get_image_array(Colorspace.rgb)
+                img = Image.fromarray(img.get())
+                in_profile = ImageCms.createProfile("sRGB")
+                out_profile = ImageCms.createProfile("LAB")
+                transform = ImageCms.buildTransformFromOpenProfiles(
+                    in_profile, out_profile, "RGB", "LAB"
+                )
+                img = ImageCms.applyTransform(img, transform)
+                img = cp.asarray(img)
+                return img
+            case _:
+                raise NotImplementedError(f'Unknown: {specify}')
+
     @cached_property
     def get_image_array_rgb(self):
-        with Image.open(self.raw_image_path, 'r') as img:
-            return cp.asarray(img)
+        return self.get_image_array(Colorspace.rgb)
 
     @cached_property
     def get_image_array_lab(self):
-        img = self.get_image_array_rgb
-        img = Image.fromarray(img.get())
-        in_profile = ImageCms.createProfile("sRGB")
-        out_profile = ImageCms.createProfile("LAB")
-        transform = ImageCms.buildTransformFromOpenProfiles(
-            in_profile, out_profile, "RGB", "LAB"
-        )
-        img = ImageCms.applyTransform(img, transform)
-        img = cp.asarray(img)
-        return img
+        return self.get_image_array(Colorspace.lab)
+
+    def get_ipath(self, path=None):
+        result = self.raw_image_path.parent / 'output' / self.raw_image_path.name
+        result = result if path is None else result / path
+        return result
+
+    def get_output_root(self):
+        return self.raw_image_path.parent / 'output' / self.raw_image_path.name
+
+    def get_opath(self, path=None, *, is_dir=True):
+        root = self.get_output_root()
+        path = root if path is None else root / path
+        return path
+
+    def get_kmeans_dir(self, *, is_input=False):
+        dir_name = f'{self.color_space.label}-cluster-{self.kmeans_n_cluster}'
+        return self.get_ipath(dir_name) if is_input else self.get_opath(dir_name)
+
+    def kmeans_get_classification_dir(self, *, is_input=False):
+        dirs = [
+            path for path in
+            self.get_kmeans_dir(is_input=is_input).glob('*')
+            if path.is_dir() and re.match(r'^\d{6}-\d{6}$', path.name)
+        ]
+        dirs.sort(key=lambda i: i.stat().st_ctime)
+        return dirs[-1] if dirs else None
+
+    def load_npz(self, path, use_numpy=False):
+        path = self.get_ipath(path) if isinstance(path, str) else path
+        array = cp.load(path).npz_file
+        array = array[array.files[0]]
+        return array if use_numpy else cp.array(array)
 
     @cached_property
     def pixel_count(self):
@@ -132,7 +181,7 @@ class EKRM:
         model.fit(colors, sample_weight=count)
         return model
 
-    def predict(self, image=None):
+    def predict(self, use_cache=True, image=None):
         arr = self.get_image_array_lab if image is None else image
         channel_count = arr.shape[-1]
         to_predict = arr.reshape((-1, channel_count))
@@ -170,22 +219,31 @@ class EKRM:
             )
             self.save_image(color_data, color_dir / name)
 
-    def get_mapping_dict(self, color_dir):
-        files = color_dir.glob(r'[0-9]*-color[0-9]*.png')
-        files = (f.stem for f in files)
-        import re
-        regex = re.compile(r'^\d{4}-color(\d+)$')
+    def get_mapping_dict(self):
+        in_dir = self.kmeans_get_classification_dir(is_input=True)
+        files = in_dir.glob(r'[0-9]*-*/[0-9]*-color[0-9]*.png')
+        files = (f'{f.parent.name}-{f.stem}' for f in files)
+        regex = re.compile(r'^(\d{1,2})-.*?-\d{4}-color(\d+)$')
         files = (regex.match(f) for f in files)
         files = (f.groups() for f in files)
         files = (map(int, f) for f in files)
         mapping_dict = {
-            color_index: 0
-            for color_index, in files
+            color_index: group_index
+            for group_index, color_index in files
         }
         return mapping_dict
 
-    def kmeans_evaluate(self, mapping_dict, image=None):
+    def kmeans_evaluate(self, use_cache=True, image=None):
+        in_dir, opath = (
+            self.kmeans_get_classification_dir(is_input=True),
+            self.kmeans_get_classification_dir()
+        )
         groups = self.groups
+        result_name = 'classification-result'
+        if use_cache and (
+                result_path := in_dir / f'{result_name}.npz').exists():
+            return self.load_npz(result_path)
+        mapping_dict = self.get_mapping_dict()
         unmatched = list(groups)[0].index
         mapping = cp.array(
             tuple(
@@ -193,8 +251,27 @@ class EKRM:
                 for i in range(self.kmeans_n_cluster)
             ), dtype=cp.int_
         )
-        predicted = self.predict(image=image)
+        predicted = self.predict(use_cache=use_cache, image=image)
+        if image is None:
+            combined_colors_dir = self.get_opath(
+                opath / 'combined-colors')
+            rgb = self.get_image_array(Colorspace.rgb)
+            combined_dict = {g.index: [] for g in groups}
+            for i in range(self.kmeans_n_cluster):
+                combined_dict[mapping_dict[i]].append(
+                    rgb[predicted == i])
+            for g in groups:
+                combined = combined_dict[g.index]
+                if not combined:
+                    continue
+                combined = np.vstack(combined)
+                combined = self.color_data_to_square_image(combined)
+                self.save_image(combined,
+                                combined_colors_dir / f'{g.name}')
         predicted = mapping[predicted]
+        self.save_image(self.get_image_array(Colorspace.rgb),
+                        opath / 'source')
+        self.save_image(predicted, opath / result_name)
         return predicted
 
     gaussian_convolution_radius = 5
