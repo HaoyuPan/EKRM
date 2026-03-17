@@ -1,10 +1,6 @@
-import pickle
-import re
 from collections import Counter
 from dataclasses import dataclass
-from datetime import datetime
-from functools import cached_property, lru_cache
-from pathlib import Path
+from functools import cached_property
 
 import cupy as cp
 import cupyx.scipy as sp
@@ -29,7 +25,6 @@ def hex_color_to_rgb_color(hex_string):
 
 class EKRM:
     def __init__(self, path):
-        path = path if isinstance(path, Path) else Path(path)
         self.raw_image_path = path
 
     @dataclass
@@ -57,20 +52,20 @@ class EKRM:
         colors.append(hex_color_to_rgb_color('#FFFFFF00'))
         indices = cp.array(indices)
         colors = cp.array(colors)
-        mapping = cp.zeros(int(max(indices)) + 1, dtype=cp.int_)
+        mapping = cp.zeros(
+            int(max(indices)) + 1, dtype=cp.int_
+        )
         for i, g in enumerate(indices):
             mapping[g] = i
         group_index = mapping[img]
         img = cp.array(colors)[group_index]
         return img
 
-    def save_image(self, img, path, *, image_type=None):
-        path = Path(path)
-        path = path if path.suffix else path.with_suffix('.png')
-        path = self.get_opath(path, is_dir=False)
+    def save_image(self, img, path):
         if not isinstance(img, Image.Image):
             if not isinstance(img, cp.ndarray):
                 img = cp.asarray(img)
+            image_type = None
             if image_type is None:
                 if img.dtype == cp.bool_:
                     image_type = SaveAs.bit
@@ -90,73 +85,29 @@ class EKRM:
             img = Image.fromarray(img)
         img.save(str(path))
 
-    @lru_cache(maxsize=20)
-    def get_image_array(self, specify):
-        match specify:
-            case Colorspace.rgb:
-                with Image.open(self.raw_image_path, 'r') as img:
-                    return cp.asarray(img)
-            case Colorspace.hsv:
-                img = self.get_image_array(specify.rgb)
-                return cp.asarray(
-                    Image.fromarray(img.get()).convert('HSV')
-                )
-            case Colorspace.grey:
-                img = self.get_image_array(specify.rgb)
-                return cp.asarray(
-                    Image.fromarray(img.get()).convert('L')
-                ).reshape((*img.shape[:-1], 1))
-            case Colorspace.lab:
-                img = self.get_image_array(specify.rgb)
-                img = Image.fromarray(img.get())
-                in_profile = ImageCms.createProfile("sRGB")
-                out_profile = ImageCms.createProfile("LAB")
-                transform = ImageCms.buildTransformFromOpenProfiles(
-                    in_profile, out_profile, "RGB", "LAB"
-                )
-                img = ImageCms.applyTransform(img, transform)
-                img = cp.asarray(img)
-                return img
-            case Channel.rgb_red:
-                return self.get_image_array(Colorspace.rgb)[:, :, 0]
-            case Channel.rgb_green:
-                return self.get_image_array(Colorspace.rgb)[:, :, 1]
-            case Channel.rgb_blue:
-                return self.get_image_array(Colorspace.rgb)[:, :, 2]
-            case Channel.greyscale_grey:
-                return self.get_image_array(Colorspace.grey)[:, :, 0]
-            case Channel.lab_lightness_star:
-                return self.get_image_array(Colorspace.lab)[:, :, 0]
-            case Channel.lab_a_star:
-                return self.get_image_array(Colorspace.lab)[:, :, 1]
-            case Channel.lab_b_star:
-                return self.get_image_array(Colorspace.lab)[:, :, 2]
-            case _:
-                raise NotImplementedError(f'Unknown: {specify}')
+    @cached_property
+    def get_image_array_rgb(self):
+        with Image.open(self.raw_image_path, 'r') as img:
+            return cp.asarray(img)
+
+    @cached_property
+    def get_image_array_lab(self):
+        img = self.get_image_array_rgb
+        img = Image.fromarray(img.get())
+        in_profile = ImageCms.createProfile("sRGB")
+        out_profile = ImageCms.createProfile("LAB")
+        transform = ImageCms.buildTransformFromOpenProfiles(
+            in_profile, out_profile, "RGB", "LAB"
+        )
+        img = ImageCms.applyTransform(img, transform)
+        img = cp.asarray(img)
+        return img
 
     @cached_property
     def pixel_count(self):
         return int(
-            np.prod(self.get_image_array(Colorspace.rgb).shape[:2])
+            np.prod(self.get_image_array_rgb.shape[:2])
         )
-
-    def get_ipath(self, path=None):
-        result = self.raw_image_path.parent / 'output' / self.raw_image_path.name
-        result = result if path is None else result / path
-        return result
-
-    def get_output_root(self):
-        return self.raw_image_path.parent / 'output' / self.raw_image_path.name
-
-    def get_opath(self, path=None, *, is_dir=True):
-        root = self.get_output_root()
-        path = root if path is None else root / path
-        return path
-
-    def get_kmeans_dir(self, *, is_input=False):
-        dir_name = f'{self.color_space.label}-cluster-{self.kmeans_n_cluster}'
-        return self.get_ipath(
-            dir_name) if is_input else self.get_opath(dir_name)
 
     @classmethod
     def color_to_int(cls, img):
@@ -169,46 +120,33 @@ class EKRM:
     def get_unique_colors(self, img):
         return utils.get_unique_colors(img)
 
-    def kmeans_fit(self, use_cache=True):
-        if (in_path := self.get_kmeans_dir(
-                is_input=True) / 'model.pkl').exists() and use_cache:
-            with open(in_path, 'rb') as f:
-                return pickle.load(f)
+    def kmeans_fit(self):
         model = KMeans(
             n_clusters=self.kmeans_n_cluster,
             random_state=8,
             max_iter=1000,
             tol=1E-10
         )
-        img = self.get_image_array(self.color_space)
+        img = self.get_image_array_lab
         colors, count = self.get_unique_colors(img)
         model.fit(colors, sample_weight=count)
-        with open(self.get_kmeans_dir() / 'model.pkl', 'wb') as f:
-            pickle.dump(model, f)
         return model
 
-    def predict(self, use_cache=True, image=None):
-        npy_input_path = self.get_kmeans_dir(
-            is_input=True) / 'predicted.npz'
-        npy_output_path = self.get_kmeans_dir(
-            is_input=False) / 'predicted'
-        if use_cache and npy_input_path.exists():
-            return self.load_npz(npy_input_path)
-        arr = self.get_image_array(
-            self.color_space
-        ) if image is None else image
+    def predict(self, image=None):
+        arr = self.get_image_array_lab if image is None else image
         channel_count = arr.shape[-1]
         to_predict = arr.reshape((-1, channel_count))
         predicted = self.kmeans_fit().predict(to_predict)
         predicted = predicted.reshape(arr.shape[:-1])
-        self.save_image(predicted, npy_output_path)
         return predicted
 
     @classmethod
     def color_data_to_square_image(cls, color_data):
         channel_count = color_data.shape[-1]
         indexes = cp.argsort(color_data, axis=0)
-        color_data = cp.take_along_axis(color_data, indexes, axis=0)
+        color_data = cp.take_along_axis(
+            color_data, indexes, axis=0
+        )
         pixel_count = color_data.shape[0]
         side_length = cp.ceil(cp.sqrt(pixel_count)).astype(cp.int_)
         shape = (int(side_length ** 2 - pixel_count), channel_count)
@@ -218,62 +156,36 @@ class EKRM:
         ).astype(cp.uint8)
         return color_data
 
-    def generate_predict_results(self):
-        out = self.get_kmeans_dir() / datetime.now().strftime(
-            '%y%m%d-%H%M%S')
-        color_dir = self.get_opath(out / 'colors')
+    def generate_predict_results(self, color_dir):
         predicted = self.predict()
-        rgb = self.get_image_array(Colorspace.rgb)
+        rgb = self.get_image_array_rgb
         for i in range(self.kmeans_n_cluster):
             selector = predicted == i
             color_data = rgb[selector]
             pixel_count = color_data.shape[0]
             color_data = self.color_data_to_square_image(color_data)
-            name = f'{pixel_count / self.pixel_count * 10000:04.0f}-color{i}'
+            name = (
+                f'{pixel_count / self.pixel_count * 10000:04.0f}'
+                f'-color{i}'
+            )
             self.save_image(color_data, color_dir / name)
-        [self.get_opath(out / f'{g.index}-{g.name}') for g in
-         self.groups]
 
-    def kmeans_get_classification_dir(self, *, is_input=False):
-        dirs = [
-            path for path in
-            self.get_kmeans_dir(is_input=is_input).glob('*')
-            if path.is_dir() and re.match(r'^\d{6}-\d{6}$', path.name)
-        ]
-        dirs.sort(key=lambda i: i.stat().st_ctime)
-        return dirs[-1] if dirs else None
-
-    def load_npz(self, path, use_numpy=False):
-        path = self.get_ipath(path) if isinstance(path, str) else path
-        array = cp.load(path).npz_file
-        array = array[array.files[0]]
-        return array if use_numpy else cp.array(array)
-
-    def get_mapping_dict(self):
-        in_dir = self.kmeans_get_classification_dir(is_input=True)
-        files = in_dir.glob(r'[0-9]*-*/[0-9]*-color[0-9]*.png')
-        files = (f'{f.parent.name}-{f.stem}' for f in files)
-        regex = re.compile(r'^(\d{1,2})-.*?-\d{4}-color(\d+)$')
+    def get_mapping_dict(self, color_dir):
+        files = color_dir.glob(r'[0-9]*-color[0-9]*.png')
+        files = (f.stem for f in files)
+        import re
+        regex = re.compile(r'^\d{4}-color(\d+)$')
         files = (regex.match(f) for f in files)
         files = (f.groups() for f in files)
         files = (map(int, f) for f in files)
         mapping_dict = {
-            color_index: group_index
-            for group_index, color_index in files
+            color_index: 0
+            for color_index, in files
         }
         return mapping_dict
 
-    def kmeans_evaluate(self, use_cache=True, image=None):
-        in_dir, opath = (
-            self.kmeans_get_classification_dir(is_input=True),
-            self.kmeans_get_classification_dir()
-        )
+    def kmeans_evaluate(self, mapping_dict, image=None):
         groups = self.groups
-        result_name = 'classification-result'
-        if use_cache and (
-                result_path := in_dir / f'{result_name}.npz').exists():
-            return self.load_npz(result_path)
-        mapping_dict = self.get_mapping_dict()
         unmatched = list(groups)[0].index
         mapping = cp.array(
             tuple(
@@ -281,27 +193,8 @@ class EKRM:
                 for i in range(self.kmeans_n_cluster)
             ), dtype=cp.int_
         )
-        predicted = self.predict(use_cache=use_cache, image=image)
-        if image is None:
-            combined_colors_dir = self.get_opath(
-                opath / 'combined-colors')
-            rgb = self.get_image_array(Colorspace.rgb)
-            combined_dict = {g.index: [] for g in groups}
-            for i in range(self.kmeans_n_cluster):
-                combined_dict[mapping_dict[i]].append(
-                    rgb[predicted == i])
-            for g in groups:
-                combined = combined_dict[g.index]
-                if not combined:
-                    continue
-                combined = np.vstack(combined)
-                combined = self.color_data_to_square_image(combined)
-                self.save_image(combined,
-                                combined_colors_dir / f'{g.name}')
+        predicted = self.predict(image=image)
         predicted = mapping[predicted]
-        self.save_image(self.get_image_array(Colorspace.rgb),
-                        opath / 'source')
-        self.save_image(predicted, opath / result_name)
         return predicted
 
     gaussian_convolution_radius = 5
@@ -329,20 +222,10 @@ class EKRM:
         kernel = cp.round_(kernel).astype(cp.int_)
         return kernel
 
-    @cached_property
-    def gaussian_convolution_kernel(self):
-        return self.get_gaussian_convolution_kernel()
-
-    @cached_property
-    def convolution_result(self):
-        return self.convolve()
-
     def convolve(self, src=None, kernel_radius=None):
         radius = kernel_radius
         radius = self.gaussian_convolution_radius if radius is None else radius
         src = self.kmeans_evaluate() if src is None else src
-        out_dir = self.kmeans_get_classification_dir() / f'convolution/kernel-radius-{radius}'
-        time_str = datetime.now().strftime('%y%m%d-%H%M%S')
         kernel = self.get_gaussian_convolution_kernel(radius)
         max_index = cp.zeros_like(src, dtype=cp.uint8)
         max_value = cp.zeros_like(src, dtype=cp.float64)
@@ -359,14 +242,7 @@ class EKRM:
             selected = layer >= max_value
             max_index[selected] = group.index
             max_value[selected] = layer[selected]
-        self.save_image(max_index, out_dir / f'{time_str}.png')
-        del src, kernel, layer, max_value, selected
-        self.clean_gpu_memory()
         return max_index
-
-    @classmethod
-    def clean_gpu_memory(cls):
-        cp.get_default_memory_pool().free_all_blocks()
 
     @classmethod
     def np_indexed_image_to_contours(cls, image):
@@ -394,11 +270,14 @@ class EKRM:
                 (row := all_meta.shape[0]),
                 row + layer_meta.shape[0]
             )
-            layer_meta = np.where(layer_meta == -1, -1,
-                                  mapping[layer_meta])
+            layer_meta = np.where(
+                layer_meta == -1, -1, mapping[layer_meta]
+            )
             is_outer = layer_meta[:, -1] == -1
             layer_meta = layer_meta[is_outer, :]
-            contours = [c for i, c in zip(is_outer, contours) if i]
+            contours = [
+                c for i, c in zip(is_outer, contours) if i
+            ]
             area = np.array(
                 [cls.np_get_area_of_contour(c) for c in contours]
             ).reshape((-1, 1))
@@ -459,13 +338,17 @@ class EKRM:
     @classmethod
     def np_contours_to_indexed_image(cls, contours, hierarchy, shape,
                                      fill_value=0):
-        result_layer = np.full(shape, fill_value=fill_value,
-                               dtype=np.int_)
-        for contour, color_index in zip(contours,
-                                        hierarchy[0, :, -2]):
+        result_layer = np.full(
+            shape, fill_value=fill_value, dtype=np.int_
+        )
+        for contour, color_index in zip(
+                contours, hierarchy[0, :, -2]
+        ):
             if contour.shape[0] == 0:
                 continue
-            cv2.fillPoly(result_layer, [contour], int(color_index))
+            cv2.fillPoly(
+                result_layer, [contour], int(color_index)
+            )
         return np.array(result_layer)
 
     @staticmethod
@@ -493,10 +376,10 @@ class EKRM:
                     for y in range(output.shape[1] - height + 1):
                         sub_arr = output[x:x + width, y:y + height]
                         if np.sum(sub_arr == previous_tpl) == count:
-                            sub_arr = np.where(selector, replaced_tpl,
-                                               sub_arr)
-                            output[x:x + width,
-                            y:y + height] = sub_arr
+                            sub_arr = np.where(
+                                selector, replaced_tpl, sub_arr
+                            )
+                            output[x:x + width, y:y + height] = sub_arr
                 output = np.rot90(output)
         return output
 
@@ -508,16 +391,11 @@ class EKRM:
         output = self._numba_np_indexed_to_boundary(output)
         return output
 
-    def _fix_noizy_convolve(self, image, radius, out):
-        self.save_image(image,
-                        out.parent / f'{out.stem}-1-before-convolve')
+    def _fix_noizy_convolve(self, image, radius):
         image = self.convolve(image, radius)
-        self.save_image(image,
-                        out.parent / f'{out.stem}-2-after-convolve')
         return image
 
-    def _fix_noizy_domain_area(self, image, pixel_count, out,
-                               max_iter):
+    def _fix_noizy_domain_area(self, image, pixel_count, max_iter):
         fill_value = -99
         for index in range(max_iter):
             contours, meta = self.np_indexed_image_to_contours(
@@ -537,8 +415,6 @@ class EKRM:
                 cp.abs(new_image - fill_value) < 1E-3,
                 convolved, new_image
             )
-            self.save_image(image,
-                            out.parent / f'{out.stem}-iter-{index}')
             if cp.array_equal(image, new_image):
                 break
             image = new_image
@@ -561,28 +437,19 @@ class EKRM:
         pixel_count = int(
             np.ceil(image.size / 10000)
         ) if pixel_count is None else pixel_count
-        output_dir_name = (
-            f'fix-noize-initial-convolve-{convolve_radius}-'
-            f'pixel-{pixel_count}'
-        )
-        out = self.kmeans_get_classification_dir() / output_dir_name
         max_iter = int(
             np.ceil(np.sqrt(pixel_count))
         ) if max_iter is None else max_iter
         image = self._fix_noizy_convolve(
-            image, convolve_radius, self.get_opath(out / 'stage-1')
+            image, convolve_radius
         )
         image = self._fix_noizy_domain_area(
-            image, pixel_count, self.get_opath(out / 'stage-2'),
-            max_iter
+            image, pixel_count, max_iter
         )
         image = self._fix_noizy_convolve(
-            image, convolve_radius, self.get_opath(out / 'stage-3')
+            image, convolve_radius
         )
         image = self._fix_noizy_domain_area(
-            image, pixel_count, self.get_opath(out / 'stage-4'),
-            max_iter
+            image, pixel_count, max_iter
         )
-        self.save_image(image, out / 'fixed')
-        self.clean_gpu_memory()
         return image

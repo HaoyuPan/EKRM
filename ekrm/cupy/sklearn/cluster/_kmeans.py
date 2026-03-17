@@ -46,11 +46,15 @@ class KMeans(_KMeans):
             sklearn.cluster._kmeans._kmeans_single_lloyd
         )
         new = wrapper(previous[0]), wrapper(previous[1])
-        sklearn.cluster._kmeans._kmeans_single_elkan, \
-            sklearn.cluster._kmeans._kmeans_single_lloyd = new
+        (
+            sklearn.cluster._kmeans._kmeans_single_elkan,
+            sklearn.cluster._kmeans._kmeans_single_lloyd
+        ) = new
         yield
-        sklearn.cluster._kmeans._kmeans_single_elkan, \
-            sklearn.cluster._kmeans._kmeans_single_lloyd = previous
+        (
+            sklearn.cluster._kmeans._kmeans_single_elkan,
+            sklearn.cluster._kmeans._kmeans_single_lloyd
+        ) = previous
 
     def fit(self, X, y=None, sample_weight=None):
         X = _(X)

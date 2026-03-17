@@ -23,7 +23,8 @@ def get_unique_colors(img):
     colors_int = color_to_int(img).reshape(-1)
     colors_int, count = cp.unique(
         colors_int, return_counts=True)
-    colors = int_to_color(colors_int, channel_count=img.shape[-1])
+    colors = int_to_color(
+        colors_int, channel_count=img.shape[-1])
     return colors, count
 
 
