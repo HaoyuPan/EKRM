@@ -53,16 +53,15 @@ class KMeans(_KM):
 
     def fit(self, X, y=None, sample_weight=None):
         X = _(X)
-        y = y if y is None else _(y)
-        sample_weight = (
-            sample_weight if sample_weight is None else _(sample_weight)
-        )
+        if y is not None:
+            y = _(y)
+        if sample_weight is not None:
+            sample_weight = _(sample_weight)
         with self.log_hist():
             return super().fit(X, y, sample_weight)
 
     def predict(self, X, sample_weight=None):
         X = _(X)
-        sample_weight = (
-            sample_weight if sample_weight is None else _(sample_weight)
-        )
+        if sample_weight is not None:
+            sample_weight = _(sample_weight)
         return _arr(super().predict(X, sample_weight))
