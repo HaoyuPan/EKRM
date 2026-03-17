@@ -1,7 +1,6 @@
 import re
 from collections import Counter
 from dataclasses import dataclass
-from datetime import datetime
 from functools import cached_property, lru_cache
 from pathlib import Path
 
@@ -30,6 +29,19 @@ class EKRM:
     def __init__(self, path):
         path = path if isinstance(path, Path) else Path(path)
         self.raw_image_path = path
+        
+        # 初始化所有路径
+        self.input_dir = path.parent
+        self.output_root = self.input_dir / 'output' / path.stem
+        self.kmeans_dir = self.output_root / f'{self.color_space.label}-cluster-{self.kmeans_n_cluster}'
+        self.classification_dir = self.kmeans_dir / 'current'
+        self.combined_colors_dir = self.classification_dir / 'combined-colors'
+        
+        # 创建所有目录
+        self.output_root.mkdir(parents=True, exist_ok=True)
+        self.kmeans_dir.mkdir(parents=True, exist_ok=True)
+        self.classification_dir.mkdir(parents=True, exist_ok=True)
+        self.combined_colors_dir.mkdir(parents=True, exist_ok=True)
 
     @dataclass
     class Group:
@@ -48,6 +60,7 @@ class EKRM:
     color_space = Colorspace.lab
     index_fill_value = 0
     kmeans_n_cluster = 100
+
 
     def index_to_rgba(self, img):
         indices = [group.index for group in self.groups]
@@ -68,7 +81,11 @@ class EKRM:
     def save_image(self, img, path):
         path = Path(path)
         path = path if path.suffix else path.with_suffix('.png')
-        path = self.get_opath(path, is_dir=False)
+        # 如果是相对路径，相对于输出根目录
+        if not path.is_absolute():
+            path = self.output_root / path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        
         if not isinstance(img, Image.Image):
             if not isinstance(img, cp.ndarray):
                 img = cp.asarray(img)
@@ -120,34 +137,11 @@ class EKRM:
     def get_image_array_lab(self):
         return self.get_image_array(Colorspace.lab)
 
-    def get_ipath(self, path=None):
-        result = self.raw_image_path.parent / 'output' / self.raw_image_path.name
-        result = result if path is None else result / path
-        return result
-
-    def get_output_root(self):
-        return self.raw_image_path.parent / 'output' / self.raw_image_path.name
-
-    def get_opath(self, path=None, *, is_dir=True):
-        root = self.get_output_root()
-        path = root if path is None else root / path
-        return path
-
-    def get_kmeans_dir(self, *, is_input=False):
-        dir_name = f'{self.color_space.label}-cluster-{self.kmeans_n_cluster}'
-        return self.get_ipath(dir_name) if is_input else self.get_opath(dir_name)
-
-    def kmeans_get_classification_dir(self, *, is_input=False):
-        dirs = [
-            path for path in
-            self.get_kmeans_dir(is_input=is_input).glob('*')
-            if path.is_dir() and re.match(r'^\d{6}-\d{6}$', path.name)
-        ]
-        dirs.sort(key=lambda i: i.stat().st_ctime)
-        return dirs[-1] if dirs else None
-
     def load_npz(self, path, use_numpy=False):
-        path = self.get_ipath(path) if isinstance(path, str) else path
+        """加载npz文件，相对路径相对于输出根目录"""
+        path = Path(path)
+        if not path.is_absolute():
+            path = self.output_root / path
         array = cp.load(path).npz_file
         array = array[array.files[0]]
         return array if use_numpy else cp.array(array)
@@ -220,12 +214,11 @@ class EKRM:
             self.save_image(color_data, color_dir / name)
 
     def get_mapping_dict(self):
-        in_dir = self.kmeans_get_classification_dir(is_input=True)
-        files = in_dir.glob(r'[0-9]*-*/[0-9]*-color[0-9]*.png')
+        files = self.classification_dir.glob(r'[0-9]*-*/[0-9]*-color[0-9]*.png')
         files = (f'{f.parent.name}-{f.stem}' for f in files)
         regex = re.compile(r'^(\d{1,2})-.*?-\d{4}-color(\d+)$')
         files = (regex.match(f) for f in files)
-        files = (f.groups() for f in files)
+        files = (f.groups() for f in files if f)
         files = (map(int, f) for f in files)
         mapping_dict = {
             color_index: group_index
@@ -234,15 +227,13 @@ class EKRM:
         return mapping_dict
 
     def kmeans_evaluate(self, use_cache=True, image=None):
-        in_dir, opath = (
-            self.kmeans_get_classification_dir(is_input=True),
-            self.kmeans_get_classification_dir()
-        )
         groups = self.groups
         result_name = 'classification-result'
-        if use_cache and (
-                result_path := in_dir / f'{result_name}.npz').exists():
-            return self.load_npz(result_path)
+        result_path = self.classification_dir / f'{result_name}.npz'
+        
+        if use_cache and result_path.exists():
+            return self.load_npz(result_path.relative_to(self.output_root))
+        
         mapping_dict = self.get_mapping_dict()
         unmatched = list(groups)[0].index
         mapping = cp.array(
@@ -253,8 +244,6 @@ class EKRM:
         )
         predicted = self.predict(use_cache=use_cache, image=image)
         if image is None:
-            combined_colors_dir = self.get_opath(
-                opath / 'combined-colors')
             rgb = self.get_image_array(Colorspace.rgb)
             combined_dict = {g.index: [] for g in groups}
             for i in range(self.kmeans_n_cluster):
@@ -267,11 +256,11 @@ class EKRM:
                 combined = np.vstack(combined)
                 combined = self.color_data_to_square_image(combined)
                 self.save_image(combined,
-                                combined_colors_dir / f'{g.name}')
+                                self.combined_colors_dir.relative_to(self.output_root) / f'{g.name}')
         predicted = mapping[predicted]
         self.save_image(self.get_image_array(Colorspace.rgb),
-                        opath / 'source')
-        self.save_image(predicted, opath / result_name)
+                        self.classification_dir.relative_to(self.output_root) / 'source')
+        self.save_image(predicted, self.classification_dir.relative_to(self.output_root) / result_name)
         return predicted
 
     gaussian_convolution_radius = 5
