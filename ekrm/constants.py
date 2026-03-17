@@ -15,10 +15,22 @@ class Channel(enum.Enum):
 
 
 class Colorspace(enum.Enum):
-    rgb = 'RGB', (Channel.rgb_red, Channel.rgb_green, Channel.rgb_blue)
-    hsv = 'HSV', (Channel.hsv_hue, Channel.hsv_saturation, Channel.hsv_value)
-    lab = 'LAB', (Channel.lab_lightness_star, Channel.lab_a_star, Channel.lab_b_star)
-    grey = 'Grey', (Channel.greyscale_grey,)
+    rgb = (
+        'RGB',
+        (Channel.rgb_red, Channel.rgb_green, Channel.rgb_blue)
+    )
+    hsv = (
+        'HSV',
+        (Channel.hsv_hue, Channel.hsv_saturation, Channel.hsv_value)
+    )
+    lab = (
+        'LAB',
+        (Channel.lab_lightness_star, Channel.lab_a_star, Channel.lab_b_star)
+    )
+    grey = (
+        'Grey',
+        (Channel.greyscale_grey,)
+    )
 
     def __init__(self, name, channels):
         self.label = name
