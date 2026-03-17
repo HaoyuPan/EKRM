@@ -1,7 +1,7 @@
 from cupy import asnumpy as _, ndarray as _Arr, array as _arr
 from cv2 import (
-    findContours as npFindContours,
-    fillPoly as npFillPoly,
+    findContours as _find,
+    fillPoly as _fill,
     RETR_TREE,
     CHAIN_APPROX_SIMPLE
 )
@@ -9,14 +9,12 @@ from cv2 import (
 __keep = (RETR_TREE, CHAIN_APPROX_SIMPLE)
 
 
-def findContours(image, mode, method, *args, **kwargs):
-    contours, hierarchy = npFindContours(
-        _(image), mode, method, *args, **kwargs
-    )
-    return [_arr(i) for i in contours], _arr(hierarchy)
+def findContours(img, mode, meth, *args, **kwargs):
+    conts, hier = _find(_(img), mode, meth, *args, **kwargs)
+    return [_arr(i) for i in conts], _arr(hier)
 
 
-def fillPoly(img, pts, color, *args, **kwargs):
-    return _arr(npFillPoly(
-        _(img), [_(i) for i in pts], color, *args, **kwargs
+def fillPoly(img, pts, col, *args, **kwargs):
+    return _arr(_fill(
+        _(img), [_(i) for i in pts], col, *args, **kwargs
     ))

@@ -2,35 +2,31 @@ import enum
 
 
 class Channel(enum.Enum):
-    rgb_red = 'Red'
-    rgb_green = 'Green'
-    rgb_blue = 'Blue'
-    lab_lightness_star = 'Lightness Star'
-    lab_a_star = 'A Star'
-    lab_b_star = 'B Star'
+    r = 'Red'
+    g = 'Green'
+    b = 'Blue'
+    l = 'Lightness Star'
+    a = 'A Star'
+    b_ = 'B Star'
 
 
 class Colorspace(enum.Enum):
     rgb = (
         'RGB',
-        (Channel.rgb_red, Channel.rgb_green, Channel.rgb_blue)
+        (Channel.r, Channel.g, Channel.b)
     )
     lab = (
         'LAB',
-        (
-            Channel.lab_lightness_star,
-            Channel.lab_a_star,
-            Channel.lab_b_star
-        )
+        (Channel.l, Channel.a, Channel.b_)
     )
 
-    def __init__(self, name, channels):
+    def __init__(self, name, chs):
         self.label = name
-        self.channels = channels
+        self.chs = chs
 
 
 class SaveAs(enum.Enum):
     rgb = 'rgb'
-    index = 'index'
+    idx = 'index'
     gray = 'gray'
     bit = 'bit'
