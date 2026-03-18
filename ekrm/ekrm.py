@@ -1,180 +1,75 @@
 import re
 from collections import Counter
-from dataclasses import dataclass
-from functools import cached_property, lru_cache
-from pathlib import Path
+from functools import cached_property
+from pickle import dumps, loads
 
 import cupy as cp
 import cupyx.scipy as sp
 import cupyx.scipy.signal
-import cv2
-import numba
 import numpy as np
-from PIL import Image as PILImage
+from PIL import ImageCms as IC
+from cv2 import CHAIN_APPROX_SIMPLE, RETR_CCOMP, polylines, \
+    fillPoly, RETR_TREE, findContours
 
-from . import utils
-from .constants import Colorspace, SaveAs
-from .cupy.PIL import Image, ImageCms
+from .cupy.PIL import Image
 from .cupy.sklearn.cluster import KMeans
-
-
-def hex2rgb(hex_str):
-    return cp.array([
-        int(hex_str[i:i + 2], 16)
-        for i in range(1, len(hex_str), 2)
-    ]).astype(np.uint8)
 
 
 class EKRM:
     groups = None
-    cs = Colorspace.lab
     idx_fill = 0
     km_n = 100
     gauss_r = 5
     fix_noise_r = 5
 
     def __init__(self, path):
-        path = path if isinstance(path, Path) else Path(path)
         self.raw_path = path
-
-        # 初始化所有路径
-        self.in_dir = path.parent
-        self.out_root = self.in_dir / 'output' / path.stem
-        self.km_dir = (
-                self.out_root /
-                f'{self.cs.label}-cluster-{self.km_n}'
-        )
+        self.km_dir = path.parent / 'output'
+        self.col_dir = self.km_dir / 'colors'
         self.cls_dir = self.km_dir / 'current'
-        self.comb_dir = self.cls_dir / 'combined'
-        self.src_path = self.cls_dir / 'source'
-        self.res_path = self.cls_dir / 'result.npz'
-
-        # 创建目录
-        self.out_root.mkdir(parents=True, exist_ok=True)
+        self.km_cache = self.km_dir / 'result.pkl'
         self.km_dir.mkdir(parents=True, exist_ok=True)
         self.cls_dir.mkdir(parents=True, exist_ok=True)
-        self.comb_dir.mkdir(parents=True, exist_ok=True)
-
-    @dataclass
-    class Group:
-        name: str
-        idx: int
-        color: str
-
-        @cached_property
-        def rgba(self):
-            c = self.color
-            if len(c.lstrip('#')) == 6:
-                c = f'{c}FF'
-            return hex2rgb(c)
-
-    def idx2rgba(self, img):
-        idxs = [g.idx for g in self.groups]
-        cols = [g.rgba for g in self.groups]
-        idxs.append(self.idx_fill)
-        cols.append(hex2rgb('#FFFFFF00'))
-        idxs = cp.array(idxs)
-        cols = cp.array(cols)
-        mapping = cp.zeros(int(max(idxs)) + 1, dtype=cp.int_)
-        for i, g in enumerate(idxs):
-            mapping[g] = i
-        g_idx = mapping[img]
-        img = cp.array(cols)[g_idx]
-        return img
-
-    def save(self, img, path):
-        path = Path(path)
-        path = path if path.suffix else path.with_suffix('.png')
-        if not path.is_absolute():
-            path = self.out_root / path
-        path.parent.mkdir(parents=True, exist_ok=True)
-
-        if isinstance(img, PILImage.Image):
-            img.save(str(path))
-            return
-
-        if not isinstance(img, cp.ndarray):
-            img = cp.asarray(img)
-
-        typ = None
-        if img.dtype == cp.bool_:
-            typ = SaveAs.bit
-        elif cp.min(img) >= 0 and cp.max(img) <= 1:
-            typ = SaveAs.gray
-        else:
-            valid_idxs = [g.idx for g in self.groups] + [cp.nan, 0]
-            if cp.all(cp.in1d(img, cp.array(valid_idxs))):
-                typ = SaveAs.idx
-
-        if typ == SaveAs.bit or typ == SaveAs.gray:
-            img = img * 255
-        elif typ == SaveAs.idx:
-            img = self.idx2rgba(img)
-
-        img = Image.fromarray(img)
-        img.save(str(path))
-
-    @lru_cache(maxsize=20)
-    def get_arr(self, spec):
-        match spec:
-            case Colorspace.rgb:
-                with Image.open(self.raw_path, 'r') as img:
-                    return cp.asarray(img)
-            case Colorspace.lab:
-                img = self.get_arr(Colorspace.rgb)
-                img = Image.fromarray(img.get())
-                in_prof = ImageCms.createProfile("sRGB")
-                out_prof = ImageCms.createProfile("LAB")
-                trans = ImageCms.buildTransformFromOpenProfiles(
-                    in_prof, out_prof, "RGB", "LAB"
-                )
-                img = ImageCms.applyTransform(img, trans)
-                img = cp.asarray(img)
-                return img
-            case _:
-                raise NotImplementedError(f'Unknown: {spec}')
+        self.col_dir.mkdir(parents=True, exist_ok=True)
 
     @cached_property
     def rgb(self):
-        return self.get_arr(Colorspace.rgb)
+        with Image.open(self.raw_path, 'r') as img:
+            return cp.asarray(img)
 
     @cached_property
     def lab(self):
-        return self.get_arr(Colorspace.lab)
+        img = Image.fromarray(self.rgb.get())
+        i, o = IC.createProfile("sRGB"), IC.createProfile("LAB")
+        trans = IC.buildTransformFromOpenProfiles(i, o, "RGB", "LAB")
+        img = IC.applyTransform(img, trans)
+        img = cp.asarray(img)
+        return img
 
-    def load_npz(self, path, use_np=False):
-        path = Path(path)
-        if not path.is_absolute():
-            path = self.out_root / path
-        arr = cp.load(path).npz_file
-        arr = arr[arr.files[0]]
-        return arr if use_np else cp.array(arr)
+    def c2i(self, img):
+        n_ch = img.shape[-1]
+        conv = 256 ** cp.arange(n_ch - 1, -1, -1)
+        return cp.sum(img * conv, axis=-1)
 
-    @cached_property
-    def n_pix(self):
-        return int(np.prod(self.rgb.shape[:2]))
-
-    @classmethod
-    def c2i(cls, img):
-        return utils.c2i(img)
-
-    @classmethod
-    def i2c(cls, ints, n_ch=3):
-        return utils.i2c(ints, n_ch)
+    def i2c(self, ints, n_ch=3):
+        fwd = 256 ** cp.arange(n_ch - 1, -1, -1)
+        bwd = 1 / cp.atleast_2d(fwd)
+        ints_2d = cp.atleast_2d(ints).T
+        return (ints_2d * bwd).astype(cp.uint8)
 
     def get_uniq(self, img):
-        return utils.get_uniq(img)
+        ints = self.c2i(img).reshape(-1)
+        ints, cnt = cp.unique(ints, return_counts=True)
+        cols = self.i2c(ints, n_ch=img.shape[-1])
+        return cols, cnt
 
     def km_fit(self):
-        model = KMeans(
-            n_clusters=self.km_n,
-            random_state=8,
-            max_iter=1000,
-            tol=1E-10
-        )
-        img = self.lab
-        cols, cnt = self.get_uniq(img)
+        if self.km_cache.exists():
+            return loads(self.km_cache.read_bytes())
+        model = KMeans(self.km_n, max_iter=1000, tol=1E-10)
+        cols, cnt = self.get_uniq(self.lab)
         model.fit(cols, sample_weight=cnt)
+        self.km_cache.write_bytes(dumps(model))
         return model
 
     def pred(self):
@@ -182,269 +77,148 @@ class EKRM:
         n_ch = arr.shape[-1]
         to_pred = arr.reshape((-1, n_ch))
         pred = self.km_fit().predict(to_pred)
-        pred = pred.reshape(arr.shape[:-1])
-        return pred
+        return pred.reshape(arr.shape[:-1])
 
-    @classmethod
-    def to_sq(cls, data):
-        n_ch = data.shape[-1]
-        idxs = cp.argsort(data, axis=0)
-        data = cp.take_along_axis(data, idxs, axis=0)
-        n = data.shape[0]
-        side = cp.ceil(cp.sqrt(n)).astype(cp.int_)
-        shape = (int(side ** 2 - n), n_ch)
-        data = cp.vstack((data, cp.ones(shape) * 255))
-        data = data.reshape(
-            (int(side), int(side), n_ch)
-        ).astype(cp.uint8)
-        return data
-
-    def gen_pred_res(self, col_dir):
-        pred = self.pred()
-        rgb = self.rgb
+    def gen_pred_res(self):
+        pred, rgb, out = self.pred(), self.rgb, self.col_dir
         for i in range(self.km_n):
             sel = pred == i
             data = rgb[sel]
-            n = data.shape[0]
-            data = self.to_sq(data)
-            name = f'{n / self.n_pix * 10000:04.0f}-color{i}'
-            self.save(data, col_dir / name)
-
-    def get_map(self):
-        files = self.cls_dir.glob(r'[0-9]*-*/[0-9]*-color[0-9]*.png')
-        files = (f'{f.parent.name}-{f.stem}' for f in files)
-        pat = re.compile(r'^(\d{1,2})-.*?-\d{4}-color(\d+)$')
-        files = (pat.match(f) for f in files)
-        files = (f.groups() for f in files if f)
-        files = (map(int, f) for f in files)
-        map_dict = {c_idx: g_idx for g_idx, c_idx in files}
-        return map_dict
+            idxs = cp.argsort(data, axis=0)
+            data = cp.take_along_axis(data, idxs, axis=0)
+            n, C = data.shape
+            s = cp.ceil(cp.sqrt(n)).astype(cp.int_)
+            shape = (int(s ** 2 - n), C)
+            data = cp.vstack((data, cp.ones(shape) * 255))
+            data = data.reshape((int(s), int(s), C)).astype(cp.uint8)
+            Image.fromarray(data.get()).save(out / f'color{i}')
 
     def km_eval(self):
-        if self.res_path.exists():
-            rel_path = self.res_path.relative_to(self.out_root)
-            return self.load_npz(rel_path)
-
-        map_dict = self.get_map()
-        unmatch = list(self.groups)[0].idx
-        mapping = cp.array(
-            tuple(map_dict.get(i, unmatch) for i in range(self.km_n)),
-            dtype=cp.int_
-        )
-        pred = self.pred()
-
-        rgb = self.get_arr(Colorspace.rgb)
-        comb_dict = {g.idx: [] for g in self.groups}
-        for i in range(self.km_n):
-            comb_dict[map_dict[i]].append(rgb[pred == i])
-
-        for g in self.groups:
-            comb = comb_dict[g.idx]
-            if not comb:
-                continue
-            comb = np.vstack(comb)
-            comb = self.to_sq(comb)
-            self.save(comb, self.comb_dir / g.name)
-
-        pred = mapping[pred]
-        self.save(self.rgb, self.src_path)
-        self.save(pred, self.res_path)
+        fs = self.cls_dir.glob(r'[0-9]*-*/color[0-9]*.png')
+        fs = (f'{f.parent.name}-{f.stem}' for f in fs)
+        fs = (re.compile(r'^color(\d+)$').match(f) for f in fs)
+        fs = (map(int, f.groups()) for f in fs if f)
+        mapp = {c: g for g, c in fs}
+        unk = list(self.groups)[0].idx
+        mapp = cp.array(
+            tuple(mapp.get(i, unk) for i in range(self.km_n)),
+            dtype=cp.int_)
+        pred = mapp[self.pred()]
         return pred
 
     def get_gauss_kernel(self):
         r = self.gauss_r
         k_shape = r * 2
         k_sigma = r / 3
-        k_x, k_y = cp.meshgrid(
-            cp.arange(k_shape), cp.arange(k_shape)
-        )
+        k_x, k_y = cp.meshgrid(cp.arange(k_shape), cp.arange(k_shape))
         k_dist = cp.sqrt((k_x - r) ** 2 + (k_y - r) ** 2)
-        k = (
-                1 / cp.sqrt(2 * cp.pi) / r *
-                cp.exp(-k_dist ** 2 / 2 / k_sigma ** 2)
-        )
-        k = k / cp.sum(k)
-        k = k * 1000000000
-        k = cp.round_(k).astype(cp.int_)
-        return k
+        k = (1 / cp.sqrt(2 * cp.pi) / r *
+             cp.exp(-k_dist ** 2 / 2 / k_sigma ** 2))
+        return cp.round(k / cp.sum(k) * 1E9).astype(cp.int_)
 
     def conv(self, src=None):
         src = self.km_eval() if src is None else src
-        k = self.get_gauss_kernel()
-        max_idx = cp.zeros_like(src, dtype=cp.uint8)
-        max_val = cp.zeros_like(src, dtype=cp.float64)
+        K = self.get_gauss_kernel()
+        idx = cp.zeros_like(src, dtype=cp.uint8)
+        val = cp.zeros_like(src, dtype=cp.float64)
         r_m1 = self.gauss_r - 1
         for g in self.groups:
-            layer = cp.equal(src, g.idx).astype(cp.float64)
-            layer = sp.signal.convolve2d(
-                layer, k, 'full'
-            )[r_m1:-r_m1, r_m1:-r_m1]
-            layer = (
-                    layer[:-1, :-1] + layer[1:, :-1] +
-                    layer[:-1, 1:] + layer[1:, 1:]
-            )
-            sel = layer >= max_val
-            max_idx[sel] = g.idx
-            max_val[sel] = layer[sel]
-        return max_idx
+            l = cp.equal(src, g.idx).astype(cp.float64)
+            l = sp.signal.convolve2d(l, K, 'full')
+            l = l[r_m1:-r_m1, r_m1:-r_m1]
+            l = (l[:-1, :-1] + l[1:, :-1] + l[:-1, 1:] + l[1:, 1:])
+            sel = l >= val
+            idx[sel] = g.idx
+            val[sel] = l[sel]
+        return idx
 
     @classmethod
-    def idx_to_contours(cls, img):
-        if isinstance(img, cp.ndarray):
-            img = img.get()
-        all_conts = []
-        all_meta = np.zeros((0, 6), dtype=np.int_)
-        for c_idx in np.unique(img):
-            conts, layer_meta = cls.bit_to_contours(
-                img == c_idx, mode=cv2.RETR_CCOMP
-            )
-            layer_meta = layer_meta.reshape((-1, 4))
-            parsed_conts, parsed_meta = [], []
-            for cont, cont_meta in zip(conts, layer_meta):
-                for c in cls.__split_cont(cont):
-                    parsed_conts.append(c)
-                    parsed_meta.append(cont_meta)
-            conts = [np.array(c) for c in parsed_conts]
-            layer_meta = np.array(parsed_meta)
-            row = all_meta.shape[0]
-            mapping = np.arange(row, row + layer_meta.shape[0])
-            layer_meta = np.where(
-                layer_meta == -1, -1, mapping[layer_meta]
-            )
-            is_outer = layer_meta[:, -1] == -1
-            layer_meta = layer_meta[is_outer, :]
-            conts = [c for i, c in zip(is_outer, conts) if i]
-            area = np.array([cls.get_area(c) for c in conts])
-            area = area.reshape((-1, 1))
-            layer_meta = np.hstack(
-                (layer_meta, np.zeros_like(area) + c_idx, area)
-            )
-            all_conts.extend(conts)
-            all_meta = np.vstack((all_meta, layer_meta))
-        idxs = np.argsort(all_meta[:, -1])[::-1]
-        all_meta = all_meta[idxs, :]
-        all_meta = all_meta.reshape((1, -1, 6))
-        all_conts = [all_conts[i] for i in idxs]
-        return all_conts, all_meta.reshape((1, -1, 6))
-
-    @classmethod
-    def bit_to_contours(cls, img, mode=cv2.RETR_TREE):
-        img = img.astype(np.uint8)
-        conts, hier = cv2.findContours(
-            img, mode, cv2.CHAIN_APPROX_SIMPLE
-        )
-        return conts, hier
-
-    @classmethod
-    def get_area(cls, cont):
+    def get_A(cls, cont):
         cont = cont.copy().reshape((-1, 2))
         cont -= np.min(cont, 0)
         shape = tuple(int(i) for i in (np.max(cont, 0) + 1))
         shape = shape[::-1]
         arr = np.zeros(shape, dtype=np.int_)
-        arr = cv2.fillPoly(arr, [cont], 1)
+        arr = fillPoly(arr, [cont], 1)
         return int(np.sum(arr))
 
     @classmethod
-    def __split_cont(cls, cont):
+    def b2cont(cls, img, mode=RETR_TREE):
+        img = img.astype(np.uint8)
+        conts, hier = findContours(img, mode, CHAIN_APPROX_SIMPLE)
+        return conts, hier
+
+    @classmethod
+    def split_cont(cls, cont):
         cont = [(x, y) for x, y in cont[:, 0, :]]
         if len(set(cont)) == len(cont):
             return [cont]
         repeated = [p for p, cnt in Counter(cont).items() if cnt == 2]
         split = [cont]
         for rep in repeated:
-            temp = []
+            tmp = []
             for c in split:
                 if c.count(rep) != 2:
-                    temp.append(c)
+                    tmp.append(c)
                     continue
-                start = c.index(rep)
-                end = c.index(rep, start + 1)
-                temp.append([*c[0:start], *c[end:]])
-                temp.append(c[start:end])
-            split = temp
+                s, e = c.index(rep), c.index(rep, s + 1)
+                tmp.extend([[*c[0:s], *c[e:]], c[s:e]])
+            split = tmp
         return split
 
     @classmethod
-    def cont_to_img(cls, conts, hier, shape, fill=0):
+    def idx_to_cont(cls, im):
+        if isinstance(im, cp.ndarray):
+            im = im.get()
+        CC = []
+        MM = np.zeros((0, 6), dtype=np.int_)
+        for c_idx in np.unique(im):
+            C, M = cls.b2cont(im == c_idx, mode=RETR_CCOMP)
+            M = M.reshape((-1, 4))
+            C2, M2 = [], []
+            for cs, m in zip(C, M):
+                for c in cls.split_cont(cs):
+                    C2.append(c), M2.append(m)
+            C, M = [np.array(c) for c in C2], np.array(M2)
+            row = MM.shape[0]
+            mapp = np.arange(row, row + M.shape[0])
+            M = np.where(M == -1, -1, mapp[M])
+            is_outer = M[:, -1] == -1
+            M = M[is_outer, :]
+            C = [c for i, c in zip(is_outer, C) if i]
+            A = np.array([cls.get_A(c) for c in C]).reshape((-1, 1))
+            M = np.hstack((M, np.zeros_like(A) + c_idx, A))
+            CC.extend(C)
+            MM = np.vstack((MM, M))
+        idxs = np.argsort(MM[:, -1])[::-1]
+        MM = MM[idxs, :]
+        MM = MM.reshape((1, -1, 6))
+        CC = [CC[i] for i in idxs]
+        return CC, MM.reshape((1, -1, 6))
+
+    @classmethod
+    def cont2img(cls, conts, hier, shape, fill=0):
         res = np.full(shape, fill_value=fill, dtype=np.int_)
         for cont, c_idx in zip(conts, hier[0, :, -2]):
             if cont.shape[0] == 0:
                 continue
-            cv2.fillPoly(res, [cont], int(c_idx))
+            fillPoly(res, [cont], int(c_idx))
         return np.array(res)
 
-    @staticmethod
-    @numba.njit()
-    def _numba_idx_to_bound(out):
-        pairs = (
-            (
-                [[0, 1, 1, 0], [0, 1, 1, 0]],
-                [[0, 1, 0, 0], [0, 1, 0, 0]]
-            ), (
-                [[2, 1, 2], [0, 1, 0], [0, 0, 0]],
-                [[2, 1, 2], [0, 0, 0], [0, 0, 0]]
-            ), (
-                [[0, 2, 2], [2, 1, 1], [2, 1, 2]],
-                [[0, 2, 2], [2, 0, 1], [2, 1, 2]],
-            )
-        )
-        pairs = [(np.array(a), np.array(b)) for a, b in pairs]
-        for prev_tpl, rep_tpl in pairs:
-            w, h = prev_tpl.shape
-            sel = prev_tpl != 2
-            cnt = w * h - np.sum(prev_tpl == 2)
-            for i in range(4):
-                for x in range(out.shape[0] - w + 1):
-                    for y in range(out.shape[1] - h + 1):
-                        sub = out[x:x + w, y:y + h]
-                        if np.sum(sub == prev_tpl) == cnt:
-                            sub = np.where(sel, rep_tpl, sub)
-                            out[x:x + w, y:y + h] = sub
-                out = np.rot90(out)
-        return out
-
-    def idx_to_bound(self, img):
-        img = utils.to_np(img)
-        out = np.zeros_like(img)
-        conts, meta = self.idx_to_contours(img)
-        cv2.polylines(out, conts, True, 1)
-        out = self._numba_idx_to_bound(out)
-        return out
-
-    def _fix_noise_conv(self, img):
-        return self.conv(img)
-
-    def _fix_noise_area(self, img, n_pix, max_iter):
-        fill = -99
-        for idx in range(max_iter):
-            conts, meta = self.idx_to_contours(img.get())
-            v = np.where(meta[0, :, -1] < n_pix)[0]
+    def fix_impulse(self, img):
+        F = -99
+        n_pix = int(np.ceil(img.size / 10000))
+        for idx in range(int(np.ceil(np.sqrt(n_pix)))):
+            cont, M = self.idx_to_cont(img.get())
+            v = np.where(M[0, :, -1] < n_pix)[0]
             if v.shape[0] == 0:
                 continue
-            cnt = np.min(v)
-            new_img = cp.array(
-                self.cont_to_img(
-                    conts[:cnt], meta[:, :cnt, :],
-                    img.shape, fill=fill
-                )
-            )
-            conved = self.conv(new_img)
-            new_img = cp.where(
-                cp.abs(new_img - fill) < 1E-3,
-                conved, new_img
-            )
-            if cp.array_equal(img, new_img):
+            N = np.min(v)
+            new = self.cont2img(cont[:N], M[:, :N, :], img.shape, F)
+            new = cp.array(new)
+            conv = self.conv(new)
+            new = cp.where(cp.abs(new - F) < 1E-3, conv, new)
+            if cp.array_equal(img, new):
                 break
-            img = new_img
-        return img
-
-    def fix_noise(self, img=None):
-        img = self.km_eval() if img is None else img
-        n_pix = int(np.ceil(img.size / 10000))
-        max_iter = int(np.ceil(np.sqrt(n_pix)))
-        img = self._fix_noise_conv(img)
-        img = self._fix_noise_area(img, n_pix, max_iter)
-        img = self._fix_noise_conv(img)
-        img = self._fix_noise_area(img, n_pix, max_iter)
+            img = new
         return img
